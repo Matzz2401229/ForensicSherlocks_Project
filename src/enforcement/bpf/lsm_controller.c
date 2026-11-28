@@ -17,10 +17,18 @@
 
 static struct pw_target targets[PW_MAX_TARGETS];
 static struct lsm_guard_bpf *skel;
-static int map_fd = -1;
-static bool loop_mode, attached, output_failed;
+static int map_fd = -1, exempt_fd = -1;
+/* Exempted processes, identified by PID plus start time so a reused PID is never trusted. */
+static struct {
+    bool used;
+    uint32_t pid;
+    unsigned long long start;
+} exempted[PW_MAX_EXEMPT];
+static enum pw_target_mode target_mode = PW_USB;
+static bool attached, output_failed;
 static unsigned failures;
-static uint64_t next_id = 1, retired_denials;
+static uint64_t next_id = 1;
+static struct target_stats retired; /* counters of removed targets */
 static volatile sig_atomic_t stop_requested, status_requested;
 static struct json_object *request_id, *current_request, *socket_reply;
 static bool socket_request, serving;
@@ -30,6 +38,12 @@ static struct pw_socket_server server;
 static char prepared_connections[PW_MAX_TARGETS][256];
 static unsigned next_prepared;
 static const char *string_field(struct json_object *, const char *);
+
+static const char *mode_name(void)
+{
+    return target_mode == PW_LOCAL ? "local-files" :
+           target_mode == PW_LOOPBACK ? "test-loopback" : "usb";
+}
 
 static bool connection_prepared(const char *connection)
 {
@@ -100,7 +114,7 @@ static void prepared_reply(const char *connection, unsigned removed, bool alread
     emit(obj);
 }
 
-static struct json_object *describe(const struct pw_target *target, uint64_t denials)
+static struct json_object *describe(const struct pw_target *target, const struct target_stats *stats)
 {
     struct json_object *obj = json_object_new_object();
     json_object_object_add(obj, "target_id", json_object_new_int64(target->id));
@@ -110,29 +124,30 @@ static struct json_object *describe(const struct pw_target *target, uint64_t den
     json_object_object_add(obj, "inode", json_object_new_int64(target->key.inode));
     json_object_object_add(obj, "mount_id", json_object_new_int64(target->mount_id));
     json_object_object_add(obj, "usb_id", *target->usb_id ? json_object_new_string(target->usb_id) : NULL);
-    json_object_object_add(obj, "denied_opens", json_object_new_int64(denials));
+    json_object_object_add(obj, "denied_opens", json_object_new_int64(stats->denied_opens));
+    json_object_object_add(obj, "denied_changes", json_object_new_int64(stats->denied_changes));
     json_object_object_add(obj, "connection_id", *target->connection_id ? json_object_new_string(target->connection_id) : NULL);
     json_object_object_add(obj, "device_address", json_object_new_int64(target->device_address));
     return obj;
 }
 
-static bool read_count(struct pw_target *target, uint64_t *count)
+static bool read_count(struct pw_target *target, struct target_stats *stats)
 {
-    struct target_stats stats = {0};
-    *count = 0;
-    if (target->mapped && bpf_map_lookup_elem(map_fd, &target->key, &stats)) {
+    memset(stats, 0, sizeof(*stats));
+    if (target->mapped && bpf_map_lookup_elem(map_fd, &target->key, stats)) {
         error_record("counter_read_failed", strerror(errno), target->id);
         stop_requested = 1;
         return false;
     }
-    *count = stats.denied_opens;
     return true;
 }
 
-static void target_event(const char *type, struct pw_target *target, const char *reason, uint64_t count)
+static void target_event(const char *type, struct pw_target *target, const char *reason,
+                         const struct target_stats *stats)
 {
+    static const struct target_stats none;
     struct json_object *obj = record(type);
-    json_object_object_add(obj, "target", describe(target, count));
+    json_object_object_add(obj, "target", describe(target, stats ? stats : &none));
     json_object_object_add(obj, "enforcement_active", json_object_new_boolean(attached));
     if (reason)
         json_object_object_add(obj, "reason", json_object_new_string(reason));
@@ -144,6 +159,10 @@ static bool bind_request(struct pw_target *target)
     if (!current_request)
         return true;
     struct json_object *value;
+    if (target_mode == PW_LOCAL &&
+        (json_object_object_get_ex(current_request, "expected_usb_id", &value) ||
+         json_object_object_get_ex(current_request, "expected_address", &value)))
+        return false;
     const char *connection = string_field(current_request, "connection_id");
     if (json_object_object_get_ex(current_request, "connection_id", &value)) {
         if (!connection || !*connection || strlen(connection) >= sizeof(target->connection_id))
@@ -189,7 +208,7 @@ static int add_target(const char *path)
     struct pw_target candidate;
     char message[256], reason[64];
     int slot = -1;
-    if (pw_target_open(path, loop_mode, &candidate, message)) {
+    if (pw_target_open(path, target_mode, &candidate, message)) {
         error_record("invalid_target", message, 0);
         return -1;
     }
@@ -243,13 +262,13 @@ static int add_target(const char *path)
     }
     targets[slot] = candidate;
     if (attached)
-        target_event("lsm_target_added", &targets[slot], NULL, 0);
+        target_event("lsm_target_added", &targets[slot], NULL, NULL);
     return 0;
 }
 
 static bool remove_target(struct pw_target *target, const char *reason)
 {
-    uint64_t count;
+    struct target_stats count;
     if (!read_count(target, &count))
         return false;
     if (target->mapped && bpf_map_delete_elem(map_fd, &target->key)) {
@@ -257,8 +276,9 @@ static bool remove_target(struct pw_target *target, const char *reason)
         stop_requested = 1;
         return false;
     }
-    retired_denials += count;
-    target_event("lsm_target_removed", target, reason, count);
+    retired.denied_opens += count.denied_opens;
+    retired.denied_changes += count.denied_changes;
+    target_event("lsm_target_removed", target, reason, &count);
     pw_target_close(target); /* Drop the rule before releasing its inode/mount reference. */
     return true;
 }
@@ -308,15 +328,103 @@ static void prepare_remove(const char *connection)
         prepared_reply(connection, removed, false);
 }
 
+/* Start time (clock ticks since boot, field 22 of /proc/PID/stat), or 0 if the process is gone. */
+static unsigned long long process_start(uint32_t pid)
+{
+    char path[64], text[1024];
+    snprintf(path, sizeof(path), "/proc/%u/stat", pid);
+    FILE *source = fopen(path, "re");
+    if (!source)
+        return 0;
+    size_t count = fread(text, 1, sizeof(text) - 1, source);
+    fclose(source);
+    text[count] = '\0';
+    char *field = strrchr(text, ')'); /* the command name may itself contain spaces */
+    if (!field)
+        return 0;
+    field++;
+    for (int position = 3; position < 22; position++) {
+        field = strchr(field + 1, ' ');
+        if (!field)
+            return 0;
+    }
+    return strtoull(field + 1, NULL, 10);
+}
+
+static void exempt_event(const char *type, uint32_t pid)
+{
+    struct json_object *obj = record(type);
+    json_object_object_add(obj, "pid", json_object_new_int64(pid));
+    emit(obj);
+}
+
+static void exempt_process(struct json_object *obj)
+{
+    struct json_object *value;
+    if (!json_object_object_get_ex(obj, "pid", &value) || !json_object_is_type(value, json_type_int) ||
+        json_object_get_int64(value) <= 1 || json_object_get_int64(value) > 4194304) {
+        error_record("invalid_command", "EXEMPT requires the integer pid of a running process", 0);
+        return;
+    }
+    uint32_t pid = (uint32_t)json_object_get_int64(value);
+    unsigned long long start = process_start(pid);
+    if (!start) {
+        error_record("invalid_command", "EXEMPT process is not running", 0);
+        return;
+    }
+    int slot = -1;
+    for (int i = 0; i < PW_MAX_EXEMPT; i++) {
+        if (exempted[i].used && exempted[i].pid == pid && exempted[i].start == start) {
+            exempt_event("lsm_exempted", pid);
+            return;
+        }
+        if (!exempted[i].used && slot < 0)
+            slot = i;
+    }
+    __u8 one = 1;
+    if (slot < 0) {
+        error_record("exempt_limit", "Too many exempted processes", 0);
+        return;
+    }
+    if (bpf_map_update_elem(exempt_fd, &pid, &one, BPF_ANY)) {
+        error_record("map_update_failed", strerror(errno), 0);
+        return;
+    }
+    exempted[slot].used = true;
+    exempted[slot].pid = pid;
+    exempted[slot].start = start;
+    exempt_event("lsm_exempted", pid);
+}
+
+/* Drop an exemption as soon as its process exits, before the PID can be reused. */
+static void expire_exemptions(void)
+{
+    for (int i = 0; i < PW_MAX_EXEMPT && !stop_requested; i++) {
+        if (!exempted[i].used || process_start(exempted[i].pid) == exempted[i].start)
+            continue;
+        if (bpf_map_delete_elem(exempt_fd, &exempted[i].pid) && errno != ENOENT) {
+            error_record("map_delete_failed", strerror(errno), 0);
+            stop_requested = 1;
+            return;
+        }
+        exempted[i].used = false;
+        exempt_event("lsm_exempt_ended", exempted[i].pid);
+    }
+}
+
 static void expire_targets(void)
 {
     char reason[64];
     for (int i = 0; i < PW_MAX_TARGETS && !stop_requested; i++) {
         if (targets[i].used && !pw_target_alive(&targets[i], reason)) {
             /* A departed device/mount is ordinary lifecycle cleanup. The bridge
-             * detects an unexpected missing registration while still connected. */
-            if (strcmp(reason, "device_disconnected") && strcmp(reason, "device_changed") &&
-                strcmp(reason, "mount_unavailable"))
+             * detects an unexpected missing registration while still connected.
+             * In local-files mode only an exempted process can unlink a target, so an
+             * unlinked VM file was destroyed by the response stage: report it, not an error. */
+            bool lifecycle = !strcmp(reason, "device_disconnected") || !strcmp(reason, "device_changed") ||
+                             !strcmp(reason, "mount_unavailable") ||
+                             (target_mode == PW_LOCAL && !strcmp(reason, "target_unlinked"));
+            if (!lifecycle)
                 error_record("target_expired", reason, targets[i].id);
             remove_target(&targets[i], reason);
         }
@@ -327,9 +435,9 @@ static void status(void)
 {
     struct json_object *obj = record("lsm_status");
     struct json_object *items = json_object_new_array();
-    uint64_t total = retired_denials;
+    struct target_stats total = retired;
     for (int i = 0; i < PW_MAX_TARGETS; i++) {
-        uint64_t count;
+        struct target_stats count;
         if (!targets[i].used)
             continue;
         if (!read_count(&targets[i], &count)) {
@@ -337,8 +445,9 @@ static void status(void)
             json_object_put(obj);
             return;
         }
-        total += count;
-        json_object_array_add(items, describe(&targets[i], count));
+        total.denied_opens += count.denied_opens;
+        total.denied_changes += count.denied_changes;
+        json_object_array_add(items, describe(&targets[i], &count));
     }
     json_object_object_add(obj, "targets", items);
     struct json_object *prepared = json_object_new_array();
@@ -346,12 +455,18 @@ static void status(void)
         if (*prepared_connections[i])
             json_object_array_add(prepared, json_object_new_string(prepared_connections[i]));
     json_object_object_add(obj, "prepared_connections", prepared);
+    struct json_object *exempt_pids = json_object_new_array();
+    for (int i = 0; i < PW_MAX_EXEMPT; i++)
+        if (exempted[i].used)
+            json_object_array_add(exempt_pids, json_object_new_int64(exempted[i].pid));
+    json_object_object_add(obj, "exempt_pids", exempt_pids);
     json_object_object_add(obj, "enforcement_active", json_object_new_boolean(attached));
-    json_object_object_add(obj, "denied_opens", json_object_new_int64(total));
+    json_object_object_add(obj, "denied_opens", json_object_new_int64(total.denied_opens));
+    json_object_object_add(obj, "denied_changes", json_object_new_int64(total.denied_changes));
     json_object_object_add(obj, "failures", json_object_new_int(failures));
     json_object_object_add(obj, "rejected_clients", json_object_new_int(server.rejected_clients));
     json_object_object_add(obj, "rejected_requests", json_object_new_int(server.rejected_requests));
-    json_object_object_add(obj, "mode", json_object_new_string(loop_mode ? "test-loopback" : "usb"));
+    json_object_object_add(obj, "mode", json_object_new_string(mode_name()));
     emit(obj);
 }
 
@@ -408,7 +523,8 @@ static void command(char *line, size_t length)
             strcmp(key, "path") && strcmp(key, "target_id") && strcmp(key, "connection_id") &&
             strcmp(key, "expected_controller_id") && strcmp(key, "expected_usb_id") &&
             strcmp(key, "expected_address") && strcmp(key, "expected_major") &&
-            strcmp(key, "expected_minor") && strcmp(key, "expected_inode") && strcmp(key, "expected_mount_id"))
+            strcmp(key, "expected_minor") && strcmp(key, "expected_inode") && strcmp(key, "expected_mount_id") &&
+            strcmp(key, "pid"))
             op = NULL;
     }
     if (!op) {
@@ -420,7 +536,15 @@ static void command(char *line, size_t length)
         emit(ack);
         stop_requested = 1;
     } else if (!strcmp(op, "PREPARE_REMOVE")) {
-        prepare_remove(string_field(obj, "connection_id"));
+        if (target_mode == PW_LOCAL)
+            error_record("unsupported_command", "Local files are independent of USB removal; stop the owning service to release them", 0);
+        else
+            prepare_remove(string_field(obj, "connection_id"));
+    } else if (!strcmp(op, "EXEMPT")) {
+        if (exempt_fd < 0)
+            error_record("unsupported_command", "EXEMPT needs a loaded guard", 0);
+        else
+            exempt_process(obj);
     } else if (!strcmp(op, "ADD") || !strcmp(op, "restrict")) {
         const char *path = string_field(obj, "path");
         if (!path)
@@ -449,7 +573,7 @@ static void command(char *line, size_t length)
             emit(absent);
         }
     } else {
-        error_record("invalid_command", "Use ADD, REMOVE, LIST, STATUS, PREPARE_REMOVE, or STOP", 0);
+        error_record("invalid_command", "Use ADD, REMOVE, LIST, STATUS, EXEMPT, PREPARE_REMOVE, or STOP", 0);
     }
     request_id = current_request = NULL;
     json_object_put(obj);
@@ -505,13 +629,14 @@ static bool prerequisites(void)
 
 int main(int argc, char **argv)
 {
-    bool check = false, inspect = false, control = false;
+    bool check = false, inspect = false, control = false, mode_selected = false;
     const char *socket_path = "/run/portwatchman/lsm_controller.sock";
     char input[65537];
     size_t used = 0;
     int option, result = EXIT_FAILURE, stdin_flags = -1;
     static const struct option options[] = {
         {"usb", no_argument, NULL, 'u'}, {"test-loopback", no_argument, NULL, 'l'},
+        {"local-files", no_argument, NULL, 'L'},
         {"control-stdin", no_argument, NULL, 'c'}, {"check", no_argument, NULL, 'k'},
         {"serve", no_argument, NULL, 'S'}, {"socket", required_argument, NULL, 's'},
         {"inspect", no_argument, NULL, 'i'}, {"help", no_argument, NULL, 'h'}, {NULL, 0, NULL, 0}
@@ -523,19 +648,26 @@ int main(int argc, char **argv)
         targets[i].fd = targets[i].node_fd = -1;
     while ((option = getopt_long(argc, argv, "", options, NULL)) != -1) {
         switch (option) {
-        case 'u': loop_mode = false; break;
-        case 'l': loop_mode = true; break;
+        case 'u': case 'l': case 'L':
+            if (mode_selected) {
+                fputs("Choose exactly one target mode\n", stderr);
+                return 2;
+            }
+            mode_selected = true;
+            target_mode = option == 'L' ? PW_LOCAL : option == 'l' ? PW_LOOPBACK : PW_USB;
+            break;
         case 'c': control = true; break;
         case 'S': serving = true; break;
         case 's': serving = true; socket_path = optarg; break;
         case 'k': check = true; break;
         case 'i': inspect = true; break;
         case 'h':
-            puts("Usage: lsm_controller [--usb|--test-loopback] --serve [--socket PATH] [FILE...]\n"
-                 "       lsm_controller [--usb|--test-loopback] [--control-stdin] FILE...\n"
-                 "       lsm_controller --inspect [--usb|--test-loopback] FILE\n"
+            puts("Usage: lsm_controller [--local-files|--usb|--test-loopback] --serve [--socket PATH] [FILE...]\n"
+                 "       lsm_controller [--local-files|--usb|--test-loopback] [--control-stdin] FILE...\n"
+                 "       lsm_controller --inspect [--local-files|--usb|--test-loopback] FILE\n"
                  "       lsm_controller --check\n"
-                 "SIGUSR1 requests status; SIGINT/SIGTERM stop and detach.");
+                 "SIGUSR1 requests status; SIGINT/SIGTERM stop and detach.\n"
+                 "EXEMPT {\"pid\": N} lets one running process through the guard until it exits.");
             return 0;
         default: return 2;
         }
@@ -577,7 +709,7 @@ int main(int argc, char **argv)
         if (add_target(argv[i]))
             goto done;
     if (inspect) {
-        target_event("lsm_target_inspected", &targets[0], NULL, 0);
+        target_event("lsm_target_inspected", &targets[0], NULL, NULL);
         result = 0;
         goto done;
     }
@@ -599,8 +731,9 @@ int main(int argc, char **argv)
         goto done;
     }
     map_fd = bpf_map__fd(skel->maps.target_map);
-    if (map_fd < 0) {
-        error_record("map_unavailable", "Cannot obtain target_map", 0);
+    exempt_fd = bpf_map__fd(skel->maps.exempt_map);
+    if (map_fd < 0 || exempt_fd < 0) {
+        error_record("map_unavailable", "Cannot obtain the guard maps", 0);
         goto done;
     }
     for (int i = 0; i < PW_MAX_TARGETS; i++) {
@@ -626,9 +759,9 @@ int main(int argc, char **argv)
     attached = true;
     for (int i = 0; i < PW_MAX_TARGETS; i++)
         if (targets[i].used)
-            target_event("lsm_target_added", &targets[i], NULL, 0);
+            target_event("lsm_target_added", &targets[i], NULL, NULL);
     struct json_object *ready = record("lsm_ready");
-    json_object_object_add(ready, "mode", json_object_new_string(loop_mode ? "test-loopback" : "usb"));
+    json_object_object_add(ready, "mode", json_object_new_string(mode_name()));
     json_object_object_add(ready, "scope", json_object_new_string("new data opens of selected file identities"));
     if (serving)
         json_object_object_add(ready, "socket_path", json_object_new_string(server.path));
@@ -641,6 +774,7 @@ int main(int argc, char **argv)
         }
     }
     while (!stop_requested) {
+        expire_exemptions();
         expire_targets();
         if (status_requested) {
             status_requested = 0;

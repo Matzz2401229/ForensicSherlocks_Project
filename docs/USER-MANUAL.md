@@ -4,21 +4,25 @@ PortWatchman controls newly connected USB devices on Linux. It keeps devices on
 selected USB buses blocked until their reported identity matches an allowlist.
 An unapproved device remains blocked and can trigger a configured response, such
 as locking the session. Optional BPF-LSM protection denies new opens of selected
-files on an approved USB drive.
+files on the VM's internal filesystem, independently of USB connections.
 
 This guide is for users operating the tool in an Ubuntu virtual machine or
 reviewing its behaviour for a demonstration. PortWatchman is an academic prototype;
 the [limitations](#limitations) describe the boundaries of its protection.
+
+New to PortWatchman? Start with the [quick start](../QUICKSTART.md): Part A sets it
+up and configures it, Part B tests each behaviour. For a project overview, see the
+[README](../README.md).
 
 ## Contents
 
 - [How it works](#how-it-works)
 - [Requirements and installation](#requirements-and-installation)
 - [Prepare your USB and configuration](#prepare-your-usb-and-configuration)
-- [Run from the terminal](#run-from-the-terminal)
 - [Install and operate the background service](#install-and-operate-the-background-service)
+- [Run in a terminal (troubleshooting)](#run-in-a-terminal-troubleshooting)
 - [Manage the allowlist and enrol a new USB](#manage-the-allowlist-and-enrol-a-new-usb)
-- [Optional protection for selected USB files](#optional-protection-for-selected-usb-files)
+- [Protect selected files inside the VM](#protect-selected-files-inside-the-vm)
 - [Configure response actions](#configure-response-actions)
 - [Understand status and logs](#understand-status-and-logs)
 - [Troubleshooting and recovery](#troubleshooting-and-recovery)
@@ -30,7 +34,11 @@ the [limitations](#limitations) describe the boundaries of its protection.
 ```mermaid
 flowchart TD
     Start["Start PortWatchman"] --> Check["Check configuration and prerequisites"]
-    Check --> Default["Set default-deny on selected USB buses"]
+    Check --> Local{"VM-file protection configured?"}
+    Local -->|Yes| Protect["Register selected internal files with BPF-LSM"]
+    Protect --> Verify["Confirm every required file is protected"]
+    Verify --> Default["Set default-deny on selected USB buses"]
+    Local -->|No| Default
     Default --> Ready["Pipeline ready: wait for a new USB connection"]
     Ready --> USB["USB connects and starts blocked"]
     USB --> Monitor["eBPF detects USB setup"]
@@ -40,10 +48,7 @@ flowchart TD
     Policy -->|Yes| Revalidate{"Identity still valid and allowed?"}
     Revalidate -->|Yes| Allow["Authorise the device"]
     Revalidate -->|No| Refuse["Refuse authorisation and report the outcome"]
-    Allow --> LSM{"File protection configured for this rule?"}
-    LSM -->|Yes| Register["After mounting, register selected files with BPF-LSM"]
-    LSM -->|No| Log["Log outcomes and continue monitoring"]
-    Register --> Log
+    Allow --> Log["Log outcomes and continue monitoring"]
     Refuse --> Log
 
     Policy -->|No| Block["Keep the device blocked"]
@@ -55,7 +60,8 @@ flowchart TD
     Log --> Ready
 ```
 
-Selected-file protection begins only after successful registration. Component or
+Configured VM-file protection must be registered successfully before service readiness.
+It remains active across USB connections and disconnections. Component or
 registration failures follow the recovery behaviour described below: the service
 reports failure, stops its components and retains deny state for explicit recovery.
 
@@ -65,7 +71,7 @@ reports failure, stops its components and retains deny state for explicit recove
 | The pipeline becomes ready | Reports `service_ready` and healthy status; the installed systemd unit reports running |
 | A new USB connects | Reads its reported vendor ID, product ID and optional serial/port constraint |
 | The device matches the allowlist | Revalidates its identity and authorises the device |
-| An approved storage device mounts | Registers configured files with the optional BPF-LSM controller |
+| VM-file protection is enabled | Registers the configured internal files before USB arming/readiness and checks their registrations approximately every second |
 | The device does not match | Keeps it blocked and sends the result to the response component |
 | A normal stop is requested | Releases file restrictions, stops components and restores the recorded original bus defaults |
 | A component fails unexpectedly | Reports failure, stops the remaining components and retains default-deny for explicit recovery |
@@ -73,10 +79,11 @@ reports failure, stops its components and retains deny state for explicit recove
 **Response preview does not disable USB enforcement.** A normal service run changes
 USB authorisation even with `apply_responses: false`. That setting previews only
 the response plan: for example, it reports a planned lock without locking the screen.
+Configured VM-file restrictions also remain live when responses are in preview.
 
 Use the service with the test USB **disconnected until readiness**. Devices already
 connected retain their existing access and are not automatically re-evaluated or
-enrolled in file protection at startup. When using VMware, connect the USB to the
+enrolled in the legacy USB-file bridge at startup. Configured VM files are protected at startup regardless of connected devices. When using VMware, connect the USB to the
 Ubuntu guest through VMware's USB/removable-device controls. Guest enforcement
 does not protect the Windows host.
 
@@ -92,7 +99,7 @@ does not protect the Windows host.
 | Python | Python 3.10 or later; application Python components use the standard library |
 | Monitor | bpftrace; the recorded environment used `0.20.2` |
 | Permissions | `sudo`/root for live monitoring, enforcement, service operation and controller access |
-| USB storage | An intended test drive; optional file protection requires a mounted filesystem and existing regular files |
+| Test files | Existing regular files on the VM disk for VM-file protection; a mounted USB filesystem only for legacy USB-file mode |
 
 The application runs inside Linux. You may edit and push code on Windows, then
 pull it into Ubuntu, but do not run the Linux enforcement commands on Windows.
@@ -108,7 +115,7 @@ sudo apt update
 sudo apt install -y git python3 bpftrace usbutils udisks2 clang llvm \
   linux-tools-common build-essential pkg-config libbpf-dev libelf-dev libjson-c-dev
 
-git clone 'REPLACE_WITH_REPOSITORY_URL' portwatchman
+git clone https://github.com/Matzz2401229/ForensicSherlocks_Project.git portwatchman
 cd portwatchman
 mkdir -p logs
 ```
@@ -163,9 +170,9 @@ kernel/boot configuration; installing bpftool alone does not enable it.
 | `/run/portwatchman/lsm_controller.sock` | Default root-only file-protection control socket |
 
 The shipped allowlist is empty and its default action is `block`. The shipped
-enforcement configuration selects buses automatically. For an initial demonstration,
-use an explicit selected-bus profile as below; a bus may also contain a mouse,
-keyboard or hub. Newly connecting peripherals on that bus are subject to its policy.
+enforcement configuration manages every USB bus (`"managed_buses": "auto"`), and so
+does the profile below. A managed bus may also carry a mouse, keyboard or hub;
+peripherals that connect while PortWatchman is armed are checked like any other device.
 
 The service profile selects these configuration files:
 
@@ -174,7 +181,8 @@ The service profile selects these configuration files:
 | `policy` | Allowlist JSON file |
 | `enforcement` | Managed buses and saved-state location |
 | `responses` | Response plan JSON file |
-| `lsm` | Bridge JSON file, or `null` to disable selected-file protection |
+| `local_lsm` | JSON file listing absolute VM file paths; `null` disables VM-file protection |
+| `lsm` | Legacy USB-file bridge JSON file; keep `null` when using `local_lsm` |
 | `apply_responses` | Boolean; `false` previews responses, `true` executes the plan |
 | `startup_timeout` | Readiness timeout in seconds; default 90, allowed 1–120 |
 | `shutdown_timeout` | Pipeline drain timeout in seconds; default 30, allowed 1–60 |
@@ -220,10 +228,14 @@ cat logs/manual-device.json
 
 Continue only after inspection succeeds and the file describes the intended drive.
 
-### Generate a selected-bus profile
+### Generate a profile
 
-This creates a matching allowlist, a lock-only response plan in preview mode,
-and a service profile. It writes local configuration only; it does not arm a bus.
+The quickest way is the quick-start generator, `scripts/quickstart_config.py`
+([quick start](../QUICKSTART.md), step A5), which also sets up protected and destroyed
+files. The script below builds a minimal profile by hand instead.
+
+It creates a matching allowlist, a lock-only response plan in preview mode,
+and a service profile. It writes local configuration only; it does not arm any bus.
 It refuses existing output files or saved arm state so an earlier profile is not
 silently overwritten. If you already have a profile, edit it deliberately instead.
 
@@ -258,7 +270,7 @@ documents = {
     "policy": {"schema_version": 1, "default_action": "block", "allowlist": [rule]},
     "enforcement": {
         "schema_version": 1,
-        "managed_buses": ["usb" + str(device["bus"])],
+        "managed_buses": "auto",
         "state_file": str(state),
     },
     "responses": {
@@ -277,7 +289,7 @@ documents = {
 }
 for name, document in documents.items():
     files[name].write_text(json.dumps(document, indent=2) + "\n")
-print("Created selected-bus profile: logs/manual-service.json")
+print("Created profile: logs/manual-service.json")
 PY
 
 python3 src/daemon/portwatchman.py --config logs/manual-service.json validate
@@ -285,7 +297,7 @@ sudo python3 src/daemon/portwatchman.py --config logs/manual-service.json check
 ```
 
 Expect `valid: true` and `service_preflight_passed`. `validate` checks configuration;
-`check` runs prerequisite checks without arming the bus or leaving protection running.
+`check` runs prerequisite checks without arming any bus or leaving protection running.
 
 If a device has no serial, the generated rule matches its vendor/product pair.
 That permits other devices reporting the same pair. Serial matching narrows the
@@ -306,59 +318,17 @@ filesystem. If authorised but not mounted, use `udisksctl mount -b "$USB_PARTITI
 and read the actual mount directory. Shell variables do not automatically carry
 over to another terminal.
 
-## Run from the terminal
-
-Unmount the drive successfully, then disconnect it:
-
-```bash
-udisksctl unmount -b "$USB_PARTITION"
-```
-
-Start the supervisor from the repository root:
-
-```bash
-sudo python3 src/daemon/portwatchman.py --config logs/manual-service.json run
-```
-
-Wait for `service_ready` before reconnecting the USB. In another terminal:
-
-```bash
-sudo python3 '/path/to/portwatchman/src/daemon/portwatchman.py' status
-lsblk -o NAME,TRAN,SIZE,FSTYPE,MOUNTPOINTS
-```
-
-The matching drive should be authorised and available to mount. An unlisted drive
-on the managed bus should remain unauthorised, with no usable storage partition;
-the response plan is reported but not applied in preview mode.
-
-Press **Ctrl+C in the supervisor terminal** to stop normally. Expect
-`service_stopped` with `ok: true` and `buses_restored: true`. Inspect bus state:
-
-```bash
-python3 src/enforcement/usb_authorization.py \
-  --config logs/manual-enforcement.json status
-```
-
-Expect `armed: false` and the recorded original bus default restored. A stopped
-service status reports `running: false`, `healthy: false` and a nonzero status-command
-exit code; that does not by itself mean shutdown failed.
-
-For a lock-only demonstration after preview, this foreground override enables the
-configured response plan for that run:
-
-```bash
-sudo python3 src/daemon/portwatchman.py \
-  --config logs/manual-service.json run --apply-responses
-```
-
-An unapproved connection can now lock the Ubuntu screen. Unlock normally to review
-the output. The override enables **all configured actions**, so review the response
-plan first if you changed it. Do not run standalone pipelines or another controller
-alongside the supervisor.
-
 ## Install and operate the background service
 
 ### Install once
+
+The background service is the intended way to run PortWatchman. A foreground
+`run` stops when its terminal is closed: its responses and file protection end,
+while the USB buses stay in default-deny until restored. The service has no
+terminal, keeps running when terminals are closed or the user logs out, and starts
+at boot when enabled. The [quick start](../QUICKSTART.md) (step A7) generates a
+ready profile, `logs/quick-service-deploy.json`, with the owner's USB allowed and
+responses applied.
 
 Stop any foreground run and restore its saved state before installation. If you
 want optional file protection, prepare it using the next relevant section before
@@ -394,7 +364,21 @@ Editing `config/` or `logs/` in the clone does not change the installed service.
 | Inspect last exit result | `sudo systemctl show portwatchman -p Result -p ExecMainStatus` |
 | Read recent logs | `sudo journalctl -u portwatchman -n 100 --no-pager -o cat` |
 | Follow live logs | `sudo journalctl -u portwatchman -f -o cat` |
+| Follow live events as readable lines | `sudo python3 /opt/portwatchman/src/daemon/portwatchman.py follow` (add `--recent 50` for earlier events) |
+| Switch the installed profile (stopped only) | `sudo python3 scripts/install_service.py --config PROFILE.json --replace-config` from the checkout |
 | Check boot enablement | `systemctl is-enabled portwatchman` |
+
+The log shows the monitor heartbeat, its policy health echo and the file-protection
+status check only when their content changes (for example a new denied open or a
+failure); unchanged repeats are still checked but not logged. Add `--log-all` to a
+foreground `run` to see every record. The installed service logs JSON; `follow`
+prints one short readable line per important event (USB allowed or blocked, denied
+file opens, responses, problems and shutdown), the same as `--summary` does for a
+foreground `run`.
+
+`--replace-config` copies the new profile's configuration over the installed one
+and removes optional files the new profile does not use. It refuses while the
+service is running or while saved arm state exists; restore that state first.
 
 Keep the USB disconnected at startup, wait for healthy readiness, then connect it.
 Normal `systemctl start` waits for pipeline readiness, not just creation of a Python
@@ -445,9 +429,72 @@ To stop and disable automatic startup:
 sudo systemctl disable --now portwatchman
 ```
 
+Protection then stays on across reboots until you disable it. A normal shutdown
+stops the service cleanly; after a forced power-off, VMware reset or a `force`/
+`immediate` power response, the next boot sets the old boot's arm state aside and
+arms again instead of refusing to start. `systemctl stop` alone lasts only until
+the next boot; use `disable --now` to turn protection off for good.
+
 Boot startup does not guarantee protection before readiness or automatically
-process devices already present. Bus numbering can change. File protection still
-needs the approved USB filesystem to be mounted; unattended mounting is not provided.
+process devices already present. Bus numbering can change. VM files must already
+exist and their internal filesystem must be mounted at service startup. Only the
+legacy USB-file mode waits for an approved USB mount; unattended USB mounting is
+not provided.
+
+## Run in a terminal (troubleshooting)
+
+A terminal run is for troubleshooting and short tests only. It stops when its
+terminal is closed or the user logs out: responses and file protection end, while
+the USB buses stay in default-deny until restored. For real use, install the
+[background service](#install-and-operate-the-background-service).
+
+Unmount the drive successfully, then disconnect it:
+
+```bash
+udisksctl unmount -b "$USB_PARTITION"
+```
+
+Start the supervisor from the repository root:
+
+```bash
+sudo python3 src/daemon/portwatchman.py --config logs/manual-service.json run
+```
+
+Wait for `service_ready` before reconnecting the USB. In another terminal:
+
+```bash
+sudo python3 '/path/to/portwatchman/src/daemon/portwatchman.py' status
+lsblk -o NAME,TRAN,SIZE,FSTYPE,MOUNTPOINTS
+```
+
+The matching drive should be authorised and available to mount. An unlisted drive
+should remain unauthorised, with no usable storage partition;
+the response plan is reported but not applied in preview mode.
+
+Press **Ctrl+C in the supervisor terminal** to stop normally. Expect
+`service_stopped` with `ok: true` and `buses_restored: true`. Inspect bus state:
+
+```bash
+python3 src/enforcement/usb_authorization.py \
+  --config logs/manual-enforcement.json status
+```
+
+Expect `armed: false` and the recorded original bus default restored. A stopped
+service status reports `running: false`, `healthy: false` and a nonzero status-command
+exit code; that does not by itself mean shutdown failed.
+
+For a lock-only demonstration after preview, this foreground override enables the
+configured response plan for that run:
+
+```bash
+sudo python3 src/daemon/portwatchman.py \
+  --config logs/manual-service.json run --apply-responses
+```
+
+An unapproved connection can now lock the Ubuntu screen. Unlock normally to review
+the output. The override enables **all configured actions**, so review the response
+plan first if you changed it. Do not run standalone pipelines or another controller
+alongside the supervisor.
 
 ## Manage the allowlist and enrol a new USB
 
@@ -512,7 +559,8 @@ names are rejected. Also confirm the new device's bus is in the installed
 After successful validation, disconnect the blocked drive, start the service, wait
 for readiness and reconnect. The new connection is evaluated using the rule.
 Changing a rule does not automatically re-evaluate a connection already processed.
-An LSM rule is optional for each allowed device; add one separately if needed.
+VM-file protection does not need an allowlist mapping. Only legacy USB-file mode
+uses optional file-protection mappings for allowed devices.
 
 To remove a rule while stopped:
 
@@ -522,7 +570,7 @@ sudo python3 /opt/portwatchman/src/policy/device_policy.py \
   --name additional-trusted-usb
 ```
 
-Keep LSM mappings consistent: every configured `allowlist_rule` must still name
+For legacy USB-file mode, keep mappings consistent: every `allowlist_rule` must name
 an existing policy rule. Update the bridge configuration or disable its `lsm`
 setting before removing its last mapping. Validate the complete service profile.
 Removing a rule alone does not revoke an already-authorised device.
@@ -542,163 +590,178 @@ sudo python3 /opt/portwatchman/src/enforcement/usb_authorization.py \
   --policy /etc/portwatchman/allowlist.json authorize "$USB_ID" --apply
 ```
 
-This authorises according to policy but does not register LSM protection. Use a new
-connection through the running service when selected-file protection is required.
+This authorises according to policy. VM-file protection is managed separately by
+the service and does not depend on this command or a new USB connection.
 
-## Optional protection for selected USB files
+## Protect selected files inside the VM
 
-This feature blocks **new data opens of configured file identities**. It does not
-make the entire drive inaccessible. The drive may be authorised and mounted while
-one selected file returns `Permission denied` and a control file remains readable.
+The BPF-LSM guard blocks **new data opens of explicitly selected regular files on
+the VM's internal filesystem**. Protection starts before service readiness and
+does not depend on a USB being connected, authorised, mounted or disconnected.
+USB allow/block decisions continue separately.
+
+The same denial applies to ordinary applications and root processes. This is not
+a trusted-application policy, malware detector, general copying firewall or memory
+dump prevention mechanism. Use disposable demonstration files first. Do not select
+the interpreter, service code/configuration, system programs or files needed to
+operate the VM.
+
+Protected files can also be listed in a delete response (see [Configure response
+actions](#configure-response-actions)). When the service starts its response stage,
+it exempts that one process from the guard, so on an unapproved USB the response
+alone can overwrite and delete them; every other process, including root, is still
+denied. The exemption ends when the response stage exits. A protected file that
+has been destroyed is reported (`service_protected_file_destroyed`) and its guard
+entry released, while the other files stay protected. A protected file that is
+missing when the service starts is skipped (`service_protected_file_missing`), so
+the other files and USB blocking still start.
 
 ### Build the controller
 
-With the service stopped, run in the Ubuntu clone:
+With PortWatchman stopped, run in the Ubuntu clone:
 
 ```bash
 bash src/enforcement/bpf/build.sh
 sudo src/enforcement/bpf/build/lsm_controller --check
 ```
 
-Expect `lsm_preflight_passed`. A successful build does not start persistent
-enforcement. The service will start its own controller; do not start another one.
-
-### Create a disposable example and mapping
-
-Use the matching drive while it is authorised and mounted. Confirm `USB_MOUNT`
-with `findmnt`; replace the placeholder before running:
+Warnings from the generated `vmlinux.h` kernel header are harmless. Then verify the
+build with the automated tests; the second command loads the guard and tests it on
+disposable files only:
 
 ```bash
-export USB_MOUNT='/path/to/mounted/usb'
-findmnt -T "$USB_MOUNT" -o SOURCE,TARGET,FSTYPE
+python3 -m unittest discover -s tests -p 'test_*.py'
+sudo python3 tests/enforcement/test_bpf_lsm.py --local
+```
 
+Expect `OK` from the unit tests and `All BPF-LSM acceptance checks passed` from the
+guard tests. Rebuild and repeat both after updating the code.
+
+### Create disposable VM files and a local profile
+
+The following uses the manual's previously prepared `logs/manual-service.json`
+profile. It creates files inside the checkout on the VM disk, not on the USB.
+For another profile, change `service_path` to that already validated profile.
+
+```bash
 python3 - <<'PY'
 import json
-import os
 from pathlib import Path
 import tempfile
 
-mount = Path(os.environ["USB_MOUNT"])
-if not mount.is_mount():
-    raise SystemExit("Expected the actual USB mount directory.")
 service_path = Path("logs/manual-service.json")
 service = json.loads(service_path.read_text())
-policy = json.loads(Path(service["policy"]).read_text())
-if not any(rule["name"] == "trusted-usb" for rule in policy["allowlist"]):
-    raise SystemExit("Expected the trusted-usb rule from the local manual profile.")
-lsm_path = Path("logs/manual-lsm.json")
-if lsm_path.exists() or service.get("lsm") is not None:
+if service.get("lsm") is not None or service.get("local_lsm") is not None:
     raise SystemExit("Existing file-protection configuration found; edit it explicitly.")
-
-fixture = Path(tempfile.mkdtemp(prefix="portwatchman-demo-", dir=mount))
-(fixture / "restricted.txt").write_text("Restricted demonstration file\n")
-(fixture / "control.txt").write_text("Readable control file\n")
-bridge = {
-    "schema_version": 1,
-    "socket_path": "/run/portwatchman/lsm_controller.sock",
-    "registration_timeout_seconds": 30,
-    "on_error": "report",
-    "rules": [{
-        "allowlist_rule": "trusted-usb",
-        "protected_paths": [f"{fixture.name}/restricted.txt"],
-    }],
-}
-lsm_path.write_text(json.dumps(bridge, indent=2) + "\n")
-service["lsm"] = str(lsm_path)
+base = Path("build/test-tmp").resolve()
+base.mkdir(parents=True, exist_ok=True)
+fixture = Path(tempfile.mkdtemp(prefix="portwatchman-vm-", dir=base))
+(fixture / "restricted.txt").write_text("Protected VM file\n")
+(fixture / "control.txt").write_text("Readable VM control\n")
+local_path = Path("logs/manual-lsm-local.json")
+with local_path.open("x") as output:
+    json.dump({
+        "schema_version": 1,
+        "socket_path": "/run/portwatchman/lsm_controller.sock",
+        "protected_paths": [str(fixture / "restricted.txt")],
+    }, output, indent=2)
+    output.write("\n")
+service["lsm"] = None
+service["local_lsm"] = str(local_path)
 service_path.write_text(json.dumps(service, indent=2) + "\n")
-print("Fixture:", fixture)
-print("Restricted:", fixture / "restricted.txt")
-print("Control:", fixture / "control.txt")
+print("Restricted VM file:", fixture / "restricted.txt")
+print("Readable control:", fixture / "control.txt")
 PY
 
 python3 src/daemon/portwatchman.py --config logs/manual-service.json validate
 sudo python3 src/daemon/portwatchman.py --config logs/manual-service.json check
 ```
 
-`protected_paths` are relative to the USB filesystem root, not `/media/...` paths.
-Each must identify an existing regular file; symlink paths and `..` are refused.
-The `allowlist_rule` name must match the policy rule exactly. Multiple files can
-be listed; the current bridge configuration allows at most 128 protected paths.
+The example format is also in `config/lsm-local.example.json`; its example target
+must exist before it can pass live preflight. Paths must be canonical absolute
+Linux paths to existing individual files. Directories, symlink components,
+traversal, USB-backed filesystems, loop devices and pseudo filesystems are refused.
+At most 128 distinct file identities can be registered. Internal block devices,
+including the guest root filesystem and verified non-USB stacked devices, are
+eligible. No protected files are created automatically by the running service.
 
-`on_error: report` reports incomplete protection without deliberately deauthorising
-the device; the supervisor treats the error as a service failure and cleans up.
-The alternative `deauthorize` attempts to revoke device access on bridge error and
-can interrupt USB I/O. Neither option eliminates the interval between authorisation,
-mounting and registration, or guarantees protection after controller exit.
+### Start and inspect
 
-For a first installation, install this updated local profile using the installer.
-For an installation originally created from this manual's matching profile, stop
-the service, copy the new bridge config, and edit the installed service profile:
+Start with the test USB disconnected, as for ordinary USB enforcement:
+
+```bash
+sudo python3 src/daemon/portwatchman.py --config logs/manual-service.json run
+```
+
+In a second terminal:
+
+```bash
+sudo python3 src/daemon/portwatchman.py status
+sudo python3 src/enforcement/lsm_client.py STATUS
+cat '/absolute/path/printed/above/restricted.txt'
+cat '/absolute/path/printed/above/control.txt'
+```
+
+Replace the example paths with the actual paths printed during preparation.
+Expect `lsm_scope: "vm-files"`, controller `mode: "local-files"`, a startup
+`lsm_local_registered` event with `protection_complete: true`, and the correct
+targets. The restricted file must return `Permission denied` even before USB
+insertion; the control must remain readable. A denied open increases
+`denied_opens`. `enforcement_active: true` alone does not prove any file is enrolled.
+Local target `usb_id` is `null`; its protocol `connection_id` is a `local:` service
+ownership identifier, not a USB connection.
+
+Connect the approved drive, check authorisation, then unmount and disconnect it
+normally. Repeat both VM file reads: the same VM files must remain protected.
+An unapproved USB should still remain blocked and trigger the configured response
+or preview. VM-file denial itself does not trigger a response action.
+
+Stop the foreground service with Ctrl+C. After normal shutdown, the restricted
+file should be readable again and the original USB bus defaults restored. Loss of
+a required registration or controller causes a service failure, not a successful
+ready state or silent re-registration. As before, controller exit detaches the
+guard; VM protection does not survive a stopped or failed controller.
+
+### Update an existing installed service
+
+Checkout changes do not update `/opt/portwatchman` or `/etc/portwatchman` by themselves.
+Stop the installed service, rebuild the native controller, and update installed
+code using the installer. Installed configuration is preserved:
 
 ```bash
 sudo systemctl stop portwatchman
-sudo install -o root -g root -m 600 logs/manual-lsm.json /etc/portwatchman/lsm.json
+bash src/enforcement/bpf/build.sh
+sudo python3 scripts/install_service.py --update-code
+sudo install -o root -g root -m 600 logs/manual-lsm-local.json /etc/portwatchman/lsm-local.json
 sudoedit /etc/portwatchman/service.json
 ```
 
-Set `"lsm": "/etc/portwatchman/lsm.json"`. Ensure its rule name exists in the
-installed policy. Copy the freshly built controller and check the installed profile:
+Set `"local_lsm": "/etc/portwatchman/lsm-local.json"` and `"lsm": null` in the
+installed service profile. Keep the policy, bus and response settings appropriate
+for your environment. The protected VM paths remain absolute paths to the files
+you selected; the installer does not relocate those files.
 
 ```bash
-sudo python3 scripts/install_service.py --update-code
-sudo python3 /opt/portwatchman/src/daemon/portwatchman.py \
-  --config /etc/portwatchman/service.json validate
-sudo python3 /opt/portwatchman/src/daemon/portwatchman.py \
-  --config /etc/portwatchman/service.json check
-```
-
-Changing the checkout's service JSON alone does not update the installation.
-
-Unmount and disconnect the drive, start the service, wait for readiness, then
-reconnect. Mounting must occur within the configured registration timeout; use
-desktop automount or mount the currently verified partition yourself.
-
-### Inspect protection
-
-For the installed service:
-
-```bash
+sudo python3 /opt/portwatchman/src/daemon/portwatchman.py --config /etc/portwatchman/service.json validate
+sudo python3 /opt/portwatchman/src/daemon/portwatchman.py --config /etc/portwatchman/service.json check
+sudo systemctl start portwatchman
+sudo python3 /opt/portwatchman/src/daemon/portwatchman.py status
 sudo python3 /opt/portwatchman/src/enforcement/lsm_client.py STATUS
 ```
 
-Wait for `lsm_bridge_registered` with `protection_complete: true`, and confirm the
-expected file appears in `targets`. Copy its actual paths into the following:
+Use `systemctl stop portwatchman` to release installed-service protection normally.
+Do not stop its controller separately or use `PREPARE_REMOVE`: that command is for
+the legacy USB-file mode and is rejected in VM-file mode.
 
-```bash
-cat '/path/to/mounted/usb/REPLACE_WITH_FIXTURE/restricted.txt'
-cat '/path/to/mounted/usb/REPLACE_WITH_FIXTURE/control.txt'
-sudo python3 /opt/portwatchman/src/enforcement/lsm_client.py STATUS
-```
+### Existing USB-file mode
 
-Expect the restricted file to be denied, the control readable, and `denied_opens`
-to increase. `enforcement_active: true` only means the controller is attached;
-an empty `targets` list means no selected files are registered.
-
-### Remove the USB while keeping the service running
-
-Protected file references can keep the mount busy. Read the current controller
-status and use the **full current connection_id**, not the USB ID or target ID:
-
-```bash
-CONNECTION_ID='REPLACE_WITH_FULL_CURRENT_CONNECTION_ID'
-sudo python3 /opt/portwatchman/src/enforcement/lsm_client.py \
-  PREPARE_REMOVE "$CONNECTION_ID"
-```
-
-Expect `lsm_connection_prepared`, then `lsm_bridge_prepared_for_removal` in the
-service journal. Confirm no active targets remain for that connection. Protection
-has deliberately ended for that connection; now unmount the verified partition:
-
-```bash
-udisksctl unmount -b "$USB_PARTITION"
-```
-
-Disconnect only after unmount succeeds. Reconnection is a new generation and should
-receive a new `connection_id` and registration. `prepared_connections` contains
-bounded recent removal markers; those are not active protected targets. If you do
-not need continued monitoring, stopping the whole service normally before unmounting
-is the simpler alternative. Do not send the controller `STOP` while its owning
-service is running; use `systemctl stop portwatchman` for normal shutdown.
+Older profiles using `lsm` and `config/lsm-bridge.example.json` continue to restrict
+selected files on an approved USB after mounting. That is a separate mode, with
+USB connection ownership and `PREPARE_REMOVE` before unmounting a protected drive.
+It is not VM-file protection. A service profile must choose either `local_lsm` or
+legacy `lsm`; both cannot be enabled together. See
+[the legacy bridge guide](STEP6-TESTING.md) for that mode, and
+[VM-file verification](VM-FILE-PROTECTION-TESTING.md) for the current VM use.
 
 ## Configure response actions
 
@@ -796,7 +859,8 @@ check connection/target identity before interpreting that as two operations.
 | `enforcement_result`, `action: allow` | Device decision/action; verify authorisation and the block device when checking actual access |
 | `action: block`, `reason: already_blocked` | Device was already unauthorised; `enforcement_applied: false` here does not mean it was allowed |
 | Device `kernel_authorized: false` inside an allow result | The identity snapshot may have been captured before authorisation; read current sysfs state to confirm |
-| `lsm_bridge_pending` | Waiting for the mounted filesystem and configured files |
+| `lsm_local_registered` | Configured VM files registered before service readiness |
+| `lsm_bridge_pending` | Legacy USB-file mode: waiting for the mounted filesystem and files |
 | `lsm_bridge_registered`, `protection_complete: true` | Files registered with the current controller |
 | `response_action`, `applied: false` | Response preview |
 | `response_action`, `applied: true`, `ok: true` | Action reported success; a power-command result is not proof of total shutdown latency |
@@ -823,9 +887,10 @@ authorised. These are Linux USB authorisation attributes, described in the
 |---|---|
 | `Device or required attributes unavailable` | Run `list` again; the selected USB ID may be wrong, disconnected or now assigned to another device |
 | Drive is absent from `lsblk` | Check whether it is intentionally blocked and whether its inspected identity matches the selected policy |
-| Drive is allowed but file protection is pending | Check the current mount, existing relative paths and rule name; mount before the registration timeout |
+| Legacy USB-file protection is pending | Check the current mount, existing relative paths and rule name; mount before the registration timeout |
+| VM-file preflight or registration fails | Check the absolute file paths, non-USB block-backed filesystem, absence of symlinks, rebuilt controller and separate cleanup targets |
 | Selected file remains readable | Confirm registration and active target identity; replacement files and pre-existing data descriptors are outside the guard's scope |
-| Unmount says `target is busy` | Use PREPARE_REMOVE for the current protected connection or stop the owning service; close other applications using the mount |
+| Unmount says `target is busy` | For legacy USB-file mode, prepare that USB connection for removal; for VM-file mode, USB removal needs no LSM command. Close other applications using the mount |
 | No screen lock | Confirm `apply_responses`, the lock action, the blocked result, cooldown and an available lockable session |
 | Ownership-lock error | An existing service/check/install/restore operation owns the runtime lock; inspect it rather than deleting the lock file |
 | Existing arm state or LSM socket refused | Identify and stop its owner, inspect logs, and restore with the exact original configuration |
@@ -870,11 +935,14 @@ For a failed foreground run using this guide's local profile, the owning command
 sudo python3 src/daemon/portwatchman.py --config logs/manual-service.json restore
 ```
 
-Recovery refuses foreign/manual state or saved state from a different boot. If
-that occurs, inspect the saved ownership, original values and current bus mapping
-with the project maintainer before changing anything. **Do not delete saved state,
-ownership records or sockets to bypass a refusal.** A forced reboot/power action
-may leave such state. Normal shutdown/reboot is the supported routine path.
+Recovery refuses foreign/manual state. Saved service state from an **earlier boot**
+is different: USB default-authorisation values live in sysfs and every boot resets
+them, so there is nothing to write back. The next service start (or `restore`) sets
+that state aside as `<state file>.previous-boot-<id>` and reports
+`service_previous_boot_state_cleared`; `check` only reports
+`service_previous_boot_state_found`. State from the **current** boot is still
+refused unless its owner restores it. **Do not delete saved state, ownership records
+or sockets to bypass a refusal.**
 
 ## Update the installed tool
 
@@ -912,7 +980,7 @@ an update. Change installed settings explicitly while stopped and validate them.
 
 ## Limitations
 
-- Only selected buses are managed. Current startup handling covers new connections
+- Only the configured buses are managed (`"auto"` manages every bus). Current startup handling covers new connections
   after readiness; existing devices and pre-start access are not automatically
   reconciled or revoked. There is no complete boot-time prevention guarantee.
 - Vendor/product IDs and serials are reported by devices and can be spoofed.
@@ -920,9 +988,14 @@ an update. Change installed settings explicitly while stopped and validate them.
 - USB authorisation controls whole devices. There is no per-interface policy or
   general composite-device/HID firewall in this application.
 - File protection follows registered regular-file identities through rename/hardlinks,
-  but does not automatically enrol replacement files. It does not cover pre-existing
-  data descriptors, mmap, raw-device access or whole volumes. Authorisation/mounting
-  occurs before registration, and controller exit removes its restrictions.
+  but does not automatically enrol replacement files. While protected, a file cannot
+  be deleted, replaced by a rename or truncated, even by root. It does not cover pre-existing
+  data descriptors, mmap, raw-device access or whole volumes. VM files are enrolled
+  before service readiness; legacy USB-file mode registers after authorisation/
+  mounting. Controller exit removes either mode's restrictions. The only exemption
+  is the service's own response stage, granted by process ID while that process runs;
+  any root process able to reach the controller socket could request one, but root
+  can already stop the service. No general memory-dump prevention is provided.
 - The service does not mount filesystems. The verified boot use involves a desktop
   session and a drive connected after readiness; unattended mounting is not provided.
 - Responses run synchronously. A long action can delay reading later events beyond

@@ -23,11 +23,25 @@ UNIT = Path("/etc/systemd/system/portwatchman.service")
 MARKER = ".portwatchman-install.json"
 FILES = (
     "src/daemon/portwatchman.py", "src/daemon/service_config.py", "src/daemon/service_runtime.py",
+    "src/daemon/service_summary.py",
     "src/monitor/usb_monitor.py", "src/monitor/usb_events.bt", "src/policy/device_policy.py",
     "src/enforcement/usb_authorization.py", "src/enforcement/lsm_client.py", "src/enforcement/lsm_bridge.py",
+    "src/enforcement/lsm_local.py",
     "src/responses/responses.py", "src/responses/response_delete.py",
 )
 CONTROLLER = "src/enforcement/bpf/build/lsm_controller"
+OPTIONAL_CONFIGS = ("lsm.json", "lsm-local.json")
+
+
+def service_active():
+    """True while the installed service is running (or starting/stopping)."""
+    return subprocess.run(["/usr/bin/systemctl", "is-active", "--quiet", "portwatchman"],
+                          timeout=30).returncode == 0
+
+
+def stale_configs(configs):
+    """Optional installed config files the new profile no longer uses."""
+    return [name for name in OPTIONAL_CONFIGS if name not in configs]
 
 
 def directory(path, mode):
@@ -77,16 +91,19 @@ def payloads(config):
     installed = {"schema_version": 1, "policy": str(ETC / "allowlist.json"),
                  "enforcement": str(ETC / "enforcement.json"), "responses": str(ETC / "responses.json"),
                  "lsm": str(ETC / "lsm.json") if config.lsm else None,
+                 "local_lsm": str(ETC / "lsm-local.json") if config.local_lsm else None,
                  "apply_responses": config.apply_responses, "startup_timeout": config.startup_timeout,
                  "shutdown_timeout": config.shutdown_timeout, "command_timeout": config.command_timeout}
     result = {"allowlist.json": config.policy.read_bytes(), "enforcement.json": encoded(enf),
               "responses.json": config.responses.read_bytes(), "service.json": encoded(installed)}
     if config.lsm:
         result["lsm.json"] = config.lsm.read_bytes()
+    if config.local_lsm:
+        result["lsm-local.json"] = config.local_lsm.read_bytes()
     return result
 
 
-def install(config_path, update=False):
+def install(config_path, update=False, replace=False):
     require_linux_root()
     lease = Lease()
     lease.acquire()
@@ -115,21 +132,25 @@ def install(config_path, update=False):
             components(config)
             configs = {}
         else:
-            if (ETC / "service.json").exists():
-                raise ServiceError("Already installed. Use --update-code to preserve installed configuration")
+            if (ETC / "service.json").exists() and not replace:
+                raise ServiceError("Already installed. Use --update-code to keep the installed configuration, "
+                                   "or --replace-config to switch to another profile")
+            if replace and service_active():
+                raise ServiceError("Stop the service first: sudo systemctl stop portwatchman")
             if (DATA / "enforcement-state.json").exists():
                 raise ServiceError("Saved service arm state exists; restore it before installation")
             config = load_config(config_path)
             configs = payloads(config)
-            for name, data in configs.items():
-                target = ETC / name
-                if target.exists() and target.read_bytes() != data:
-                    raise ServiceError(f"Conflicting partial configuration; inspect before retrying: {target}")
+            if not replace:
+                for name, data in configs.items():
+                    target = ETC / name
+                    if target.exists() and target.read_bytes() != data:
+                        raise ServiceError(f"Conflicting partial configuration; inspect before retrying: {target}")
         files = list(FILES)
         binary = ROOT / CONTROLLER
         if binary.exists():
             files.append(CONTROLLER)
-        elif config.lsm:
+        elif config.lsm_enabled:
             raise ServiceError("Build the native BPF-LSM controller before installing an LSM-enabled profile")
         hashes = {}
         for name in files:
@@ -142,10 +163,17 @@ def install(config_path, update=False):
         # Commit the service config last; a partially copied profile is not launchable.
         for name in sorted(configs, key=lambda name: name == "service.json"):
             write_file(ETC / name, configs[name], 0o600)
+        if replace:
+            for name in stale_configs(configs):
+                stale = ETC / name
+                if os.path.lexists(stale):
+                    safe_file(stale)
+                    stale.unlink()
         write_file(CODE / MARKER, encoded({"schema_version": 1, "managed_by": "portwatchman", "files": hashes}), 0o600)
         write_file(UNIT, (ROOT / "systemd/portwatchman.service").read_bytes(), 0o644)
         subprocess.run(["/usr/bin/systemctl", "daemon-reload"], check=True, timeout=30)
         print(json.dumps({"schema_version": 1, "type": "service_installed", "update_code": update,
+                          "replaced_config": replace, "profile": None if update else str(config_path),
                           "code_directory": str(CODE), "config_directory": str(ETC),
                           "start_requested": False, "enable_requested": False,
                           "message": "Installation does not change existing enablement; no start/enable command was issued"}))
@@ -157,10 +185,13 @@ def install(config_path, update=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--update-code", action="store_true", help="Update managed code/unit only; preserve installed configs and arm state")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--update-code", action="store_true", help="Update managed code/unit only; preserve installed configs and arm state")
+    mode.add_argument("--replace-config", action="store_true",
+                      help="Switch an existing installation to the --config profile (the service must be stopped)")
     args = parser.parse_args(argv)
     try:
-        return install(args.config, args.update_code)
+        return install(args.config, args.update_code, args.replace_config)
     except Exception as error:
         print(json.dumps({"schema_version": 1, "type": "service_install_error", "message": str(error)}))
         return 1

@@ -132,6 +132,15 @@ def denied(path, flags=os.O_RDONLY):
         raise AssertionError(f"Restricted file opened successfully: {path}")
 
 
+def refused(change):
+    try:
+        change()
+    except OSError as error:
+        assert error.errno == errno.EACCES, f"Expected EACCES, got {error!r}"
+    else:
+        raise AssertionError("A protected file was changed")
+
+
 def check_rejected(mode, path):
     result = subprocess.run([str(BINARY), mode, "--inspect", str(path)],
                             capture_output=True, timeout=10, text=True)
@@ -148,12 +157,14 @@ def run_checks(mode, directory, loop_device=None):
         readable(path)
     check_rejected(mode, directory)
     check_rejected(mode, directory / "missing")
-    if mode == "--test-loopback":
+    if mode in ("--test-loopback", "--local-files"):
         alias = directory / "symlink"
         alias.symlink_to(files[0].name)
         check_rejected(mode, alias)
     # Host-root target must never be accepted in physical-USB mode.
     check_rejected("--usb", Path("/etc/hostname"))
+    if mode != "--local-files":
+        check_rejected("--local-files", files[0])
     print("PASS: invalid targets rejected; all fixture files readable before enforcement", flush=True)
 
     client = Controller(mode, [files[0]])
@@ -202,18 +213,19 @@ def run_checks(mode, directory, loop_device=None):
     print("PASS: identity semantics survive rename; replacement not automatically enrolled; SIGTERM detaches", flush=True)
 
     client = Controller(mode, [files[1]])
+    other = directory / "other.txt"
+    other.write_bytes(b"replacement\n")
     try:
-        files[1].unlink()
-        with files[1].open("xb") as stream:
-            stream.write(b"PortWatchman fixture\n")
-        client.wait_for(lambda row: row["type"] == "lsm_target_removed" and row["reason"] == "target_unlinked")
-        readable(files[1])
+        for change in (files[1].unlink, lambda: other.replace(files[1]), lambda: os.truncate(files[1], 0)):
+            refused(change)
         state = client.request("status")
-        assert not state["targets"] and state["failures"] >= 1, state
-        client.stop(expected=1)
+        assert len(state["targets"]) == 1 and state["denied_changes"] >= 3 and state["failures"] == 0, state
+        client.stop()
     finally:
         client.release()
-    print("PASS: unlinked target expires; replacement accessible; degraded outcome retained", flush=True)
+        other.unlink()
+    readable(files[1])
+    print("PASS: delete, replace and truncate of a protected file refused; target kept; clean stop", flush=True)
 
     client = Controller(mode)
     try:
@@ -248,7 +260,188 @@ def run_checks(mode, directory, loop_device=None):
     finally:
         client.release()
     print("PASS: rejected/duplicate commands, oversized input and unexpected control EOF remain failures", flush=True)
-    socket_checks(mode, files, loop_device=loop_device)
+    if mode == "--local-files":
+        local_socket_checks(files)
+        local_exemption_checks(files)
+    else:
+        socket_checks(mode, files, loop_device=loop_device)
+
+
+def local_socket_checks(files):
+    from lsm_local import LocalFileGuard, LocalGuardConfig, LocalGuardError
+    parent = Path(tempfile.mkdtemp(prefix="portwatchman-local-test-", dir="/run"))
+    owner = parent.stat()
+    path = parent / "controller.sock"
+    controller = None
+    try:
+        controller = Controller("--local-files", socket_path=path)
+        client = LsmClient(str(path))
+        guard = LocalFileGuard(LocalGuardConfig(str(path), tuple(map(str, files[:2]))), client=client)
+        # An existing data descriptor is explicitly outside the new-open guard.
+        with files[0].open("rb") as existing:
+            registered = guard.start()
+            assert registered["protection_complete"] is True
+            assert existing.read() == b"PortWatchman fixture\n"
+            denied(files[0])
+            denied(files[0], os.O_WRONLY)
+            denied(files[1])
+            readable(files[2])
+        state = client.status()
+        assert state["mode"] == "local-files" and state["failures"] == 0
+        assert len(state["targets"]) == 2 and state["denied_opens"] >= 3
+        assert all(target["usb_id"] is None for target in state["targets"])
+        guard.verify()
+        # Manual removal must be detected; the manager never silently re-adds it.
+        target = state["targets"][0]
+        client.request("REMOVE", target_id=target["target_id"], connection_id=guard.owner_id)
+        try:
+            guard.verify()
+        except LocalGuardError:
+            pass
+        else:
+            raise AssertionError("A missing VM-file registration was not detected")
+        client.request("STOP")
+        closing = controller.wait_for(lambda row: row["type"] == "lsm_stopped")
+        assert closing["ok"] and controller.process.wait(timeout=10) == 0, closing
+        controller.release()
+        for file in files:
+            readable(file)
+        controller = Controller("--local-files", socket_path=path)
+        client = LsmClient(str(path))
+        guard = LocalFileGuard(LocalGuardConfig(str(path), (str(files[0]),)), client=client)
+        guard.start()
+        try:
+            client.request("PREPARE_REMOVE", connection_id=guard.owner_id)
+        except LsmClientError as error:
+            assert "unsupported_command" in str(error)
+        else:
+            raise AssertionError("USB removal command released VM files")
+        denied(files[0])
+        client.request("STOP")
+        closing = controller.wait_for(lambda row: row["type"] == "lsm_stopped")
+        assert not closing["ok"] and controller.process.wait(timeout=10) == 1, closing
+        readable(files[0])
+        print("PASS: VM-file socket registration, exact read/write denial, pre-existing descriptor boundary, missing-entry detection and independent ownership", flush=True)
+    finally:
+        if controller:
+            controller.release()
+        current = parent.stat()
+        if (current.st_dev, current.st_ino) != (owner.st_dev, owner.st_ino):
+            raise RuntimeError("Local test socket directory ownership changed; refusing cleanup")
+        shutil.rmtree(parent)
+
+
+HELPER = r'''
+import os, sys
+for line in sys.stdin:
+    action, path = line.split(" ", 1)
+    path = path.rstrip("\n")
+    try:
+        if action == "read":
+            with open(path, "rb") as stream:
+                stream.read()
+        elif action == "destroy":
+            with open(path, "r+b") as stream:  # overwrite first, as the delete response does
+                stream.write(b"\0" * len(stream.read()))
+            os.unlink(path)
+        print("ok", flush=True)
+    except OSError as error:
+        print(f"errno {error.errno}", flush=True)
+'''
+
+
+class Helper:
+    """A separate process that reads or destroys files on request, to exercise the exemption."""
+
+    def __init__(self):
+        self.process = subprocess.Popen([sys.executable, "-c", HELPER], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, text=True)
+
+    def run(self, action, path):
+        self.process.stdin.write(f"{action} {path}\n")
+        self.process.stdin.flush()
+        return self.process.stdout.readline().strip()
+
+    def stop(self):
+        self.process.stdin.close()
+        self.process.wait(timeout=10)
+
+
+def local_exemption_checks(files):
+    from lsm_local import LocalFileGuard, LocalGuardConfig, LocalGuardError
+    parent = Path(tempfile.mkdtemp(prefix="portwatchman-exempt-test-", dir="/run"))
+    owner = parent.stat()
+    path = parent / "controller.sock"
+    controller = helper = other = None
+    try:
+        controller = Controller("--local-files", socket_path=path)
+        client = LsmClient(str(path))
+        guard = LocalFileGuard(LocalGuardConfig(str(path), tuple(map(str, files[:2]))), client=client)
+        guard.start()
+        helper, other = Helper(), Helper()
+        assert guard.exempt(helper.process.pid)["pid"] == helper.process.pid
+        assert client.status()["exempt_pids"] == [helper.process.pid]
+        # Only the exempted process passes the guard; everyone else, root included, is still denied.
+        assert helper.run("read", files[0]) == "ok"
+        assert other.run("read", files[0]) == f"errno {errno.EACCES}"
+        denied(files[0])
+        assert other.run("destroy", files[1]) == f"errno {errno.EACCES}"
+        assert helper.run("destroy", files[1]) == "ok" and not files[1].exists()
+        removed = controller.wait_for(lambda row: row["type"] == "lsm_target_removed")
+        assert removed["reason"] == "target_unlinked", removed
+        state = client.status()
+        assert state["failures"] == 0 and len(state["targets"]) == 1, state
+        assert guard.verify() == [str(files[1])]  # reported as destroyed, not a failure
+        denied(files[0])  # the remaining file is still guarded
+        helper.stop()
+        ended = controller.wait_for(lambda row: row["type"] == "lsm_exempt_ended")
+        assert ended["pid"] == helper.process.pid, ended
+        assert client.status()["exempt_pids"] == []
+        assert other.run("read", files[0]) == f"errno {errno.EACCES}"
+        # A file that is gone at start-up is skipped; the others are still guarded.
+        client.request("STOP")
+        closing = controller.wait_for(lambda row: row["type"] == "lsm_stopped")
+        assert closing["ok"] and controller.process.wait(timeout=10) == 0, closing
+        controller.release()
+        controller = Controller("--local-files", socket_path=path)
+        client = LsmClient(str(path))
+        guard = LocalFileGuard(LocalGuardConfig(str(path), tuple(map(str, files[:2]))), client=client)
+        registered = guard.start()
+        assert registered["missing_paths"] == [str(files[1])], registered
+        denied(files[0])
+        client.request("STOP")
+        closing = controller.wait_for(lambda row: row["type"] == "lsm_stopped")
+        assert closing["ok"] and controller.process.wait(timeout=10) == 0, closing
+        controller.release()
+        readable(files[0])
+        # A process that is not running is never exempted (reported as a controller failure).
+        controller = Controller("--local-files", socket_path=path)
+        client = LsmClient(str(path))
+        try:
+            client.request("EXEMPT", pid=2 ** 22)
+        except LsmClientError as error:
+            assert "not running" in str(error)
+        else:
+            raise AssertionError("A process that is not running was exempted")
+        assert client.status()["exempt_pids"] == []
+        client.request("STOP")
+        closing = controller.wait_for(lambda row: row["type"] == "lsm_stopped")
+        assert not closing["ok"] and controller.process.wait(timeout=10) == 1, closing
+        print("PASS: only the exempted process can read or destroy a protected file; destroyed file reported, "
+              "not a failure; exemption ends with its process; missing file skipped at start-up", flush=True)
+    finally:
+        for process in (helper, other):
+            if process and process.process.poll() is None:
+                process.process.kill()
+        if controller:
+            controller.release()
+        if not files[1].exists():
+            with files[1].open("xb") as stream:
+                stream.write(b"PortWatchman fixture\n")
+        current = parent.stat()
+        if (current.st_dev, current.st_ino) != (owner.st_dev, owner.st_ino):
+            raise RuntimeError("Exemption test socket directory ownership changed; refusing cleanup")
+        shutil.rmtree(parent)
 
 
 def socket_checks(mode, files, loop_device=None):
@@ -447,6 +640,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--loopback", action="store_true")
+    modes.add_argument("--local", action="store_true", help="Use disposable files on the VM's internal filesystem")
     modes.add_argument("--usb", type=Path, metavar="MOUNT_DIRECTORY")
     args = parser.parse_args()
     if sys.platform != "linux" or os.geteuid() != 0:
@@ -454,7 +648,19 @@ def main():
     if not BINARY.is_file():
         parser.error("Build the controller first")
     subprocess.run([str(BINARY), "--check"], check=True)
-    if args.usb:
+    if args.local:
+        base = (REPO / "build/test-tmp").resolve()
+        base.mkdir(parents=True, exist_ok=True)
+        temporary = Path(tempfile.mkdtemp(prefix="lsm-local-", dir=base)).resolve()
+        owner = temporary.stat()
+        try:
+            run_checks("--local-files", temporary)
+        finally:
+            current = temporary.stat()
+            if temporary.parent != base or (current.st_dev, current.st_ino) != (owner.st_dev, owner.st_ino):
+                raise RuntimeError("Local fixture ownership changed; refusing cleanup")
+            shutil.rmtree(temporary)
+    elif args.usb:
         directory = usb_directory(args.usb)
         # Only this newly owned fixture directory is created/deleted on the drive.
         temporary = Path(tempfile.mkdtemp(prefix="portwatchman-lsm-", dir=directory))

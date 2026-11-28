@@ -1,5 +1,11 @@
 # Step 6: selected-file BPF-LSM enforcement
 
+> **Current use.** This guide records the original mode, which guarded files on an
+> approved USB drive. Normal use now guards selected files inside the VM
+> (`local_lsm`); see [VM-file protection testing](VM-FILE-PROTECTION-TESTING.md).
+> In that mode the service exempts only its own response stage, so step 7 can
+> destroy guarded files while everything else, including root, is still denied.
+
 Status: complete for the selected-file prototype scope in the recorded Ubuntu VM
 environment. Verification includes the 181-test suite, native build/preflight,
 loopback and physical USB enforcement, socket authentication, automatic bridge

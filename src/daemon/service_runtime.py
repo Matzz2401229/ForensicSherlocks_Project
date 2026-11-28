@@ -4,6 +4,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import stat
@@ -95,8 +96,46 @@ def owner_path(state_path):
     return Path(str(state_path) + ".service-owner.json")
 
 
+def previous_boot_owner(state_path):
+    """Return the service's owner record when it was written during an earlier boot."""
+    marker = owner_path(state_path)
+    if not marker.exists():
+        return None
+    owner = parse(marker.read_bytes())
+    if (isinstance(owner, dict) and owner.get("state_file") == str(state_path)
+            and isinstance(owner.get("boot_id"), str) and re.fullmatch(r"[0-9a-f-]{36}", owner["boot_id"])
+            and owner["boot_id"] != boot_id()):
+        return owner
+    return None
+
+
+def set_aside_previous_boot(state_path, owner):
+    """Archive arm state from an unclean shutdown; sysfs defaults reset at boot, so nothing is restored."""
+    from usb_authorization import load_state
+    state_path = Path(state_path)
+    try:
+        saved = load_state(state_path)
+        buses = saved["buses"] if saved else {}
+    except Exception:  # Unreadable old state is still archived.
+        buses = None
+    suffix = ".previous-boot-" + owner["boot_id"][:8]
+    archived = []
+    # Marker last, so an interrupted archive can be retried.
+    for path in (state_path, owner_path(state_path)):
+        if path.exists():
+            target = path.with_name(path.name + suffix)
+            os.replace(path, target)
+            archived.append(str(target))
+    return {"type": "service_previous_boot_state_cleared", "previous_boot_id": owner["boot_id"],
+            "saved_buses": buses, "archived": archived, "buses_written": False,
+            "message": "Arm state from an earlier boot was set aside; USB defaults reset at every boot"}
+
+
 def restore_owned(manager, state_path):
     from usb_authorization import restore
+    owner = previous_boot_owner(state_path)
+    if owner is not None:
+        return set_aside_previous_boot(state_path, owner)
     marker = owner_path(state_path)
     if marker.exists():
         owner = parse(marker.read_bytes())
@@ -166,13 +205,34 @@ def clean_orphans(known, emit):
     return False
 
 
+# Timer-driven records, logged only when their content (minus timestamps) changes.
+ROUTINE = {("monitor", "monitor_heartbeat"), ("policy", "policy_monitor_status"), ("lsm", "lsm_status")}
+VOLATILE = {"timestamp_ns", "received_timestamp_ns", "delivery_delay_ns", "command_id", "event_counts"}
+
+
+class RoutineFilter:
+    def __init__(self):
+        self.last = {}
+
+    def changed(self, stage, record):
+        key = (stage, record.get("type"))
+        if key not in ROUTINE:
+            return True
+        signature = {name: value for name, value in record.items() if name not in VOLATILE}
+        if self.last.get(key) == signature:
+            return False
+        self.last[key] = signature
+        return True
+
+
 class Health:
-    def __init__(self, lsm=False):
+    def __init__(self, lsm=False, local_files=False):
         self.lock = threading.Lock()
         self.flags = set()
         self.error = None
         self.closing = {}
         self.lsm = lsm
+        self.local_files = local_files
 
     def fail(self, message):
         with self.lock:
@@ -185,8 +245,8 @@ class Health:
             raise ServiceError(f"{stage} emitted an invalid event envelope")
         with self.lock:
             if stage == "lsm" and kind == "lsm_ready":
-                if record.get("mode") != "usb":
-                    self.error = "Controller did not start in USB mode"
+                if record.get("mode") != ("local-files" if self.local_files else "usb"):
+                    self.error = "Controller did not start in the configured file-protection mode"
                 self.flags.add("lsm")
             if stage == "monitor" and kind == "monitor_alive":
                 self.flags.add("monitor")
@@ -200,6 +260,8 @@ class Health:
                 self.flags.add("response_started")
             if stage == "enforcement" and kind == "lsm_bridge_started":
                 self.flags.add("bridge")
+            if stage == "local" and kind == "lsm_local_registered" and record.get("protection_complete") is True:
+                self.flags.add("local")
             if kind.endswith("_stream_closed") or kind in ("monitor_stopped", "lsm_stopped"):
                 self.closing[stage] = record
             failure = (kind.endswith("_error") or kind in ("monitor_loss", "monitor_diagnostic")
@@ -211,7 +273,7 @@ class Health:
     def ready(self):
         required = set(PIPELINE) | {"enforcement_started", "response_started"}
         if self.lsm:
-            required |= {"lsm", "bridge"}
+            required |= {"lsm", "local" if self.local_files else "bridge"}
         with self.lock:
             return self.error is None and required <= self.flags
 
@@ -221,13 +283,18 @@ class Health:
 
 
 class Host:
-    def __init__(self, config, emit):
+    def __init__(self, config, emit, clear_previous_boot=False):
         self.config = config
         self.emit = emit
+        self.clear_previous_boot = clear_previous_boot
         self.parts = components(config)
         self.policy, self.enforcement, self.responses, self.bridge = self.parts
         from usb_authorization import BusManager
         self.manager = BusManager(self.enforcement)
+        self.local_guard = None
+        if config.local_lsm:
+            from lsm_local import LocalFileGuard, load_local_config
+            self.local_guard = LocalFileGuard(load_local_config(config.local_lsm))
 
     def control(self, args):
         process = subprocess.Popen(args, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -252,22 +319,41 @@ class Host:
 
     def preflight(self):
         from usb_authorization import load_state
-        if load_state(self.enforcement.state_file) is not None or owner_path(self.enforcement.state_file).exists():
+        state_file = self.enforcement.state_file
+        owner = previous_boot_owner(state_file)
+        if owner is not None and self.clear_previous_boot:
+            self.emit(set_aside_previous_boot(state_file, owner))
+        elif owner is not None:
+            self.emit({"type": "service_previous_boot_state_found", "previous_boot_id": owner["boot_id"],
+                       "message": "Arm state from an earlier boot will be set aside when the service starts"})
+        elif load_state(state_file) is not None or owner_path(state_file).exists():
             raise ServiceError("Existing arm state found. Restore it with its owning configuration before starting the service")
         self.manager.discover()
         plan = commands(self.config)
         checked = self.control([*plan["monitor"], "--check"])
         if not any(isinstance(r, dict) and r.get("type") == "monitor_preflight" and r.get("status") == "passed" for r in checked):
             raise ServiceError("Monitor did not confirm a passed preflight")
-        if self.bridge:
+        if self.bridge or self.local_guard:
             binary = ROOT / "src/enforcement/bpf/build/lsm_controller"
             if not binary.is_file() or not os.access(binary, os.X_OK):
-                raise ServiceError("Build the native controller before enabling the LSM bridge")
-            if os.path.lexists(self.bridge.socket_path):
+                raise ServiceError("Build the native controller before enabling file protection")
+            socket_path = self.local_guard.config.socket_path if self.local_guard else self.bridge.socket_path
+            if os.path.lexists(socket_path):
                 raise ServiceError("An LSM socket already exists; stop its owner before starting this service")
             checked = self.control([str(binary), "--check"])
             if not any(isinstance(r, dict) and r.get("type") == "lsm_preflight_passed" for r in checked):
                 raise ServiceError("Controller did not confirm a passed preflight")
+            if self.local_guard:
+                for path in self.local_guard.config.protected_paths:
+                    if not os.path.lexists(path):
+                        # Possibly destroyed by a response before the last shutdown. Skip it so
+                        # the remaining files and USB blocking still start.
+                        self.emit({"type": "service_protected_file_missing", "path": path,
+                                   "message": "Protected VM file not found; it is skipped"})
+                        continue
+                    checked = self.control([str(binary), "--local-files", "--inspect", path])
+                    if not any(isinstance(r, dict) and r.get("type") == "lsm_target_inspected" for r in checked):
+                        raise ServiceError(f"Controller did not validate VM file: {path}")
         from device_policy import DeviceReader
         reader = DeviceReader()
         inventory = []
@@ -299,7 +385,22 @@ class Host:
         return restore_owned(self.manager, self.enforcement.state_file)
 
     def controller_command(self):
+        if getattr(self, "local_guard", None):
+            return [str(ROOT / "src/enforcement/bpf/build/lsm_controller"), "--local-files", "--serve",
+                    "--socket", self.local_guard.config.socket_path]
         return [str(ROOT / "src/enforcement/bpf/build/lsm_controller"), "--usb", "--serve", "--socket", self.bridge.socket_path]
+
+    def register_local(self, deadline):
+        return self.local_guard.start(deadline=deadline)
+
+    def exempt_responder(self, pid):
+        return self.local_guard.exempt(pid)
+
+    def check_local(self, *, force=False):
+        lost = self.local_guard.verify() if force else self.local_guard.tick()
+        for path in lost:
+            self.emit({"type": "service_protected_file_destroyed", "path": path,
+                       "message": "Protected VM file no longer exists; its guard entry was released"})
 
     def spawn(self, args, stdin):
         env = dict(os.environ)
@@ -322,15 +423,16 @@ class Host:
 
 
 class Supervisor:
-    def __init__(self, config, host, emit, state=None, notifier=notify, clock=time.monotonic):
+    def __init__(self, config, host, emit, state=None, notifier=notify, clock=time.monotonic, log_all=False):
         self.config, self.host, self.emit = config, host, emit
         self.state = state or (lambda _phase, _fields: None)
         self.notifier, self.clock = notifier, clock
-        self.health = Health(config.lsm is not None)
+        self.health = Health(config.lsm_enabled, local_files=config.local_lsm is not None)
         self.stop = threading.Event()
         self.processes = {}
         self.threads = []
         self.arm_attempted = False
+        self.routine = None if log_all else RoutineFilter()
 
     def save_state(self, phase, fields):
         try:
@@ -366,7 +468,8 @@ class Supervisor:
                 if not isinstance(record, dict):
                     raise ServiceError(f"{stage} emitted a non-object record")
                 self.health.observe(stage, record)
-                self.emit({"type": "service_stage_event", "stage": stage, "event": record})
+                if self.routine is None or self.routine.changed(stage, record):
+                    self.emit({"type": "service_stage_event", "stage": stage, "event": record})
                 if destination is not None:
                     destination.write(raw)
                     destination.flush()
@@ -401,6 +504,8 @@ class Supervisor:
                 code = process.poll()
                 if code is not None:
                     raise ServiceError(f"{stage} exited during startup with status {code}")
+            if self.config.local_lsm and "local" in self.health.flags:
+                self.host.check_local()
             if predicate():
                 return
             if self.clock() >= deadline:
@@ -485,25 +590,39 @@ class Supervisor:
             if self.stop.is_set():
                 raise StopRequested("Stop requested before starting components")
             startup_deadline = self.clock() + self.config.startup_timeout
-            if self.config.lsm:
+            if self.config.lsm_enabled:
                 self.spawn("lsm", self.host.controller_command())
                 self.wait_for(lambda: "lsm" in self.health.flags, max(0, startup_deadline - self.clock()))
+                if self.config.local_lsm:
+                    registered = self.host.register_local(startup_deadline)
+                    self.health.observe("local", registered)
+                    self.emit({"type": "service_stage_event", "stage": "local", "event": registered})
             if self.stop.is_set():
                 raise StopRequested("Stop requested before arming")
             self.arm_attempted = True  # Partial arm failures also own a recovery state.
             self.emit({"type": "service_bus_arm", "event": self.host.arm()})
             plan = commands(self.config)
             response = self.spawn("responses", plan["responses"])
+            if self.config.local_lsm:
+                # Only the response stage may pass the guard, so a delete response can
+                # destroy protected files. Done before any USB event can reach it.
+                exempted = self.host.exempt_responder(response.pid)
+                self.emit({"type": "service_stage_event", "stage": "local", "event": exempted})
             enforce = self.spawn("enforcement", plan["enforcement"], response.stdin)
             policy = self.spawn("policy", plan["policy"], enforce.stdin)
             self.spawn("monitor", plan["monitor"], policy.stdin)
             self.wait_for(self.health.ready, max(0, startup_deadline - self.clock()))
+            if self.config.local_lsm:
+                self.host.check_local(force=True)
             if not self.save_state("running", {"healthy": True}):
                 raise ServiceError(self.health.failure())
             self.emit({"type": "service_ready", "apply_responses": self.config.apply_responses,
-                       "lsm_enabled": self.config.lsm is not None, "scope": "new USB connections"})
+                       "lsm_enabled": self.config.lsm_enabled, "lsm_scope": self.config.lsm_scope,
+                       "scope": "new USB connections; configured VM files protected independently" if self.config.local_lsm else "new USB connections"})
             self.send_notify("READY=1\nSTATUS=USB pipeline ready")
             while not self.stop.wait(0.2):
+                if self.config.local_lsm:
+                    self.host.check_local()
                 if self.health.failure():
                     raise ServiceError(self.health.failure())
                 for name, process in self.processes.items():
