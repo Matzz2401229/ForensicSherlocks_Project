@@ -5,7 +5,7 @@ permitted devices: default-deny on managed buses (`arm`/`restore`/`status`), per
 `authorize`/`revoke` with re-validation, the `enforce` pipeline stage, and `reconcile` for
 devices connected before startup.
 
-See the "USB access control" section of the top-level README and
+See the [user manual](../../docs/USER-MANUAL.md) and
 [docs/STEP5-TESTING.md](../../docs/STEP5-TESTING.md) for usage and live testing.
 
 ## Supplementary BPF-LSM guard (step 6)

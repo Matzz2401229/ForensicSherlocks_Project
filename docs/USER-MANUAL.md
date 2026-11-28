@@ -19,8 +19,8 @@ up and configures it, Part B tests each behaviour. For a project overview, see t
 - [How it works](#how-it-works)
 - [Requirements and installation](#requirements-and-installation)
 - [Prepare your USB and configuration](#prepare-your-usb-and-configuration)
-- [Run from the terminal](#run-from-the-terminal)
 - [Install and operate the background service](#install-and-operate-the-background-service)
+- [Run in a terminal (troubleshooting)](#run-in-a-terminal-troubleshooting)
 - [Manage the allowlist and enrol a new USB](#manage-the-allowlist-and-enrol-a-new-usb)
 - [Protect selected files inside the VM](#protect-selected-files-inside-the-vm)
 - [Configure response actions](#configure-response-actions)
@@ -115,7 +115,7 @@ sudo apt update
 sudo apt install -y git python3 bpftrace usbutils udisks2 clang llvm \
   linux-tools-common build-essential pkg-config libbpf-dev libelf-dev libjson-c-dev
 
-git clone 'REPLACE_WITH_REPOSITORY_URL' portwatchman
+git clone https://github.com/Matzz2401229/ForensicSherlocks_Project.git portwatchman
 cd portwatchman
 mkdir -p logs
 ```
@@ -170,9 +170,9 @@ kernel/boot configuration; installing bpftool alone does not enable it.
 | `/run/portwatchman/lsm_controller.sock` | Default root-only file-protection control socket |
 
 The shipped allowlist is empty and its default action is `block`. The shipped
-enforcement configuration selects buses automatically. For an initial demonstration,
-use an explicit selected-bus profile as below; a bus may also contain a mouse,
-keyboard or hub. Newly connecting peripherals on that bus are subject to its policy.
+enforcement configuration manages every USB bus (`"managed_buses": "auto"`), and so
+does the profile below. A managed bus may also carry a mouse, keyboard or hub;
+peripherals that connect while PortWatchman is armed are checked like any other device.
 
 The service profile selects these configuration files:
 
@@ -228,10 +228,14 @@ cat logs/manual-device.json
 
 Continue only after inspection succeeds and the file describes the intended drive.
 
-### Generate a selected-bus profile
+### Generate a profile
 
-This creates a matching allowlist, a lock-only response plan in preview mode,
-and a service profile. It writes local configuration only; it does not arm a bus.
+The quickest way is the quick-start generator, `scripts/quickstart_config.py`
+([quick start](../QUICKSTART.md), step A5), which also sets up protected and destroyed
+files. The script below builds a minimal profile by hand instead.
+
+It creates a matching allowlist, a lock-only response plan in preview mode,
+and a service profile. It writes local configuration only; it does not arm any bus.
 It refuses existing output files or saved arm state so an earlier profile is not
 silently overwritten. If you already have a profile, edit it deliberately instead.
 
@@ -266,7 +270,7 @@ documents = {
     "policy": {"schema_version": 1, "default_action": "block", "allowlist": [rule]},
     "enforcement": {
         "schema_version": 1,
-        "managed_buses": ["usb" + str(device["bus"])],
+        "managed_buses": "auto",
         "state_file": str(state),
     },
     "responses": {
@@ -285,7 +289,7 @@ documents = {
 }
 for name, document in documents.items():
     files[name].write_text(json.dumps(document, indent=2) + "\n")
-print("Created selected-bus profile: logs/manual-service.json")
+print("Created profile: logs/manual-service.json")
 PY
 
 python3 src/daemon/portwatchman.py --config logs/manual-service.json validate
@@ -293,7 +297,7 @@ sudo python3 src/daemon/portwatchman.py --config logs/manual-service.json check
 ```
 
 Expect `valid: true` and `service_preflight_passed`. `validate` checks configuration;
-`check` runs prerequisite checks without arming the bus or leaving protection running.
+`check` runs prerequisite checks without arming any bus or leaving protection running.
 
 If a device has no serial, the generated rule matches its vendor/product pair.
 That permits other devices reporting the same pair. Serial matching narrows the
@@ -313,56 +317,6 @@ Confirm the result identifies the USB partition and its mount, not the Linux roo
 filesystem. If authorised but not mounted, use `udisksctl mount -b "$USB_PARTITION"`
 and read the actual mount directory. Shell variables do not automatically carry
 over to another terminal.
-
-## Run from the terminal
-
-Unmount the drive successfully, then disconnect it:
-
-```bash
-udisksctl unmount -b "$USB_PARTITION"
-```
-
-Start the supervisor from the repository root:
-
-```bash
-sudo python3 src/daemon/portwatchman.py --config logs/manual-service.json run
-```
-
-Wait for `service_ready` before reconnecting the USB. In another terminal:
-
-```bash
-sudo python3 '/path/to/portwatchman/src/daemon/portwatchman.py' status
-lsblk -o NAME,TRAN,SIZE,FSTYPE,MOUNTPOINTS
-```
-
-The matching drive should be authorised and available to mount. An unlisted drive
-on the managed bus should remain unauthorised, with no usable storage partition;
-the response plan is reported but not applied in preview mode.
-
-Press **Ctrl+C in the supervisor terminal** to stop normally. Expect
-`service_stopped` with `ok: true` and `buses_restored: true`. Inspect bus state:
-
-```bash
-python3 src/enforcement/usb_authorization.py \
-  --config logs/manual-enforcement.json status
-```
-
-Expect `armed: false` and the recorded original bus default restored. A stopped
-service status reports `running: false`, `healthy: false` and a nonzero status-command
-exit code; that does not by itself mean shutdown failed.
-
-For a lock-only demonstration after preview, this foreground override enables the
-configured response plan for that run:
-
-```bash
-sudo python3 src/daemon/portwatchman.py \
-  --config logs/manual-service.json run --apply-responses
-```
-
-An unapproved connection can now lock the Ubuntu screen. Unlock normally to review
-the output. The override enables **all configured actions**, so review the response
-plan first if you changed it. Do not run standalone pipelines or another controller
-alongside the supervisor.
 
 ## Install and operate the background service
 
@@ -486,6 +440,61 @@ process devices already present. Bus numbering can change. VM files must already
 exist and their internal filesystem must be mounted at service startup. Only the
 legacy USB-file mode waits for an approved USB mount; unattended USB mounting is
 not provided.
+
+## Run in a terminal (troubleshooting)
+
+A terminal run is for troubleshooting and short tests only. It stops when its
+terminal is closed or the user logs out: responses and file protection end, while
+the USB buses stay in default-deny until restored. For real use, install the
+[background service](#install-and-operate-the-background-service).
+
+Unmount the drive successfully, then disconnect it:
+
+```bash
+udisksctl unmount -b "$USB_PARTITION"
+```
+
+Start the supervisor from the repository root:
+
+```bash
+sudo python3 src/daemon/portwatchman.py --config logs/manual-service.json run
+```
+
+Wait for `service_ready` before reconnecting the USB. In another terminal:
+
+```bash
+sudo python3 '/path/to/portwatchman/src/daemon/portwatchman.py' status
+lsblk -o NAME,TRAN,SIZE,FSTYPE,MOUNTPOINTS
+```
+
+The matching drive should be authorised and available to mount. An unlisted drive
+should remain unauthorised, with no usable storage partition;
+the response plan is reported but not applied in preview mode.
+
+Press **Ctrl+C in the supervisor terminal** to stop normally. Expect
+`service_stopped` with `ok: true` and `buses_restored: true`. Inspect bus state:
+
+```bash
+python3 src/enforcement/usb_authorization.py \
+  --config logs/manual-enforcement.json status
+```
+
+Expect `armed: false` and the recorded original bus default restored. A stopped
+service status reports `running: false`, `healthy: false` and a nonzero status-command
+exit code; that does not by itself mean shutdown failed.
+
+For a lock-only demonstration after preview, this foreground override enables the
+configured response plan for that run:
+
+```bash
+sudo python3 src/daemon/portwatchman.py \
+  --config logs/manual-service.json run --apply-responses
+```
+
+An unapproved connection can now lock the Ubuntu screen. Unlock normally to review
+the output. The override enables **all configured actions**, so review the response
+plan first if you changed it. Do not run standalone pipelines or another controller
+alongside the supervisor.
 
 ## Manage the allowlist and enrol a new USB
 

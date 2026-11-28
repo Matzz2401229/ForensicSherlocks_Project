@@ -1,8 +1,15 @@
 # Verify protection of selected VM files
 
 This guide verifies the `local_lsm` service mode on Ubuntu. Previous USB-file test
-results do not establish correctness of this mode. These checks are supplied for
-the operator to run; no new Ubuntu results are claimed here.
+results do not establish correctness of this mode.
+
+Recorded results (28 November 2026, Ubuntu 24.04 VMware VMs): the root acceptance
+checks below (`test_bpf_lsm.py --local`) all passed on kernel 7.0.0-44, including
+the checks that only the exempted response stage can read and destroy a guarded file
+and that its exemption ends when that process exits. The quick start's tests B1
+(guarded files denied to root, approved USB allowed) and B5 (guarded files destroyed
+by the response to an unapproved USB) passed on the installed service on two team
+VMs. Rerun these checks for another environment.
 
 ## Build and regression checks
 

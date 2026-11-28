@@ -3,7 +3,7 @@
 This component uses real eBPF programs loaded by bpftrace and supervised by a
 Python 3 standard-library launcher. Monitoring requires no Python packages or native
 compilation. It observes events without changing USB authorisation or executing
-response actions. The verified backend version is recorded in the README.
+response actions.
 
 Commands use Bash in the Linux system under test. Start in your repository root;
 replace the path below with your clone's actual location. For dependencies and USB

@@ -59,10 +59,20 @@ program with an embedded BPF program, built for the target system with
 
 ## Documentation
 
+Three documents are all you need to set up, use and test PortWatchman:
+
 | Document | Contents |
 |---|---|
-| [Quick start](QUICKSTART.md) | Setup and configuration (Part A) and functionality tests (Part B) |
-| [User manual](docs/USER-MANUAL.md) | Installation, configuration, running as a service, allowlist, file guard, responses, logs, recovery, updates and limitations |
+| This README | What PortWatchman does, requirements and main limitations |
+| [Quick start](QUICKSTART.md) | Setup and configuration (Part A) and functionality tests (Part B). Start here |
+| [User manual](docs/USER-MANUAL.md) | Full reference: installation, configuration, running as a service, allowlist, file guard, responses, logs, recovery, updates and limitations |
+
+The remaining documents are development records: how each component was built and
+tested along the way, with the results recorded at the time. They are kept as
+evidence and are not needed to use PortWatchman.
+
+| Document | Contents |
+|---|---|
 | [Testing setup](docs/TESTING-SETUP.md) | Shared preparation for the component test guides |
 | [Step 3](docs/STEP3-TESTING.md) to [Step 9](docs/STEP9-TESTING.md) testing | Test procedures and recorded results for each component |
 | [VM-file protection testing](docs/VM-FILE-PROTECTION-TESTING.md) | Verification of the file guard |
@@ -78,13 +88,15 @@ portwatchman/
 ├── docs/                  # User manual and test guides
 ├── scripts/               # Service installer and quick-start configuration generator
 ├── src/
-│   ├── monitor/           # eBPF USB monitor
-│   ├── policy/            # Device identification and allowlist
-│   ├── enforcement/       # USB authorisation; BPF-LSM file guard (bpf/)
-│   ├── responses/         # Lock, delete, sanitise and power responses
-│   └── daemon/            # Service supervisor
+│   ├── monitor/           # Step 3: eBPF USB monitor
+│   ├── policy/            # Step 4: device identification and allowlist
+│   ├── enforcement/       # Step 5: USB authorisation; step 6: BPF-LSM file guard (bpf/)
+│   ├── responses/         # Step 7: lock, delete, sanitise and power responses
+│   └── daemon/            # Step 8: service supervisor that runs the pipeline
 ├── systemd/               # systemd unit
-└── tests/                 # Unit tests and root-only BPF-LSM acceptance tests
+├── tests/                 # Unit tests and root-only BPF-LSM acceptance tests
+├── build/                 # Created by the build: compiled controller, test files (not in Git)
+└── logs/                  # Created by you: generated profiles and saved device record (not in Git)
 ```
 
 Run the unit tests from the repository root:
